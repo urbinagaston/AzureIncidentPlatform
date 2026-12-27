@@ -1,0 +1,10 @@
+all:
+  children:
+    azure_prod_linux:
+      hosts:
+        web01.azure.internal:
+          ansible_host: 10.0.1.10
+          ansible_user: azureuser
+        web02.azure.internal:
+          ansible_host: 10.0.1.11
+          ansible_user: azureuser

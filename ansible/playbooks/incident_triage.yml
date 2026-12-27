@@ -1,0 +1,76 @@
+---
+- name: L3 SRE Incident Triage & Auto-Remediation
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    critical_service: "{{ service_name | default('nginx') }}"
+    disk_threshold_pct: 85
+    webhook_url: "{{ lookup('env', 'INCIDENT_WEBHOOK_URL') | default('') }}"
+
+  tasks:
+    - name: Run non-destructive diagnostics and conditional remediation
+      block:
+        - name: Check root filesystem usage
+          ansible.builtin.shell: "df -h / | awk 'NR==2 {print $5}' | sed 's/%//'"
+          register: disk_usage
+          changed_when: false
+
+        - name: Clean journal logs if disk usage exceeds threshold
+          ansible.builtin.command: "journalctl --vacuum-time=3d"
+          when: (disk_usage.stdout | int) >= disk_threshold_pct
+          register: journal_cleanup
+          changed_when: "'Deleted archived journal' in journal_cleanup.stdout"
+
+        - name: Check critical service status
+          ansible.builtin.systemd:
+            name: "{{ critical_service }}"
+          register: svc_status
+
+        - name: Attempt controlled restart if service is not active
+          ansible.builtin.systemd:
+            name: "{{ critical_service }}"
+            state: started
+          when: svc_status.status.ActiveState != 'active'
+
+        - name: Collect recent OOM killer events from kernel log
+          ansible.builtin.shell: "dmesg -T | grep -iE 'killed process|out of memory' | tail -n 5 || true"
+          register: oom_logs
+          changed_when: false
+
+      rescue:
+        - name: Gather last 20 lines of failing service logs
+          ansible.builtin.command: "journalctl -u {{ critical_service }} -n 20 --no-pager"
+          register: fail_logs
+          changed_when: false
+          ignore_errors: true
+
+        - name: Send structured failure payload to incident webhook (PagerDuty/Slack)
+          ansible.builtin.uri:
+            url: "{{ webhook_url }}"
+            method: POST
+            body_format: json
+            body:
+              host: "{{ inventory_hostname }}"
+              service: "{{ critical_service }}"
+              status: "REMEDIATION_FAILED"
+              disk_usage_pct: "{{ disk_usage.stdout | default('unknown') }}"
+              recent_logs: "{{ fail_logs.stdout | default('unavailable') }}"
+            status_code: [200, 201, 202, 204]
+          when: webhook_url | length > 0
+          delegate_to: localhost
+          become: false
+
+        - name: Fail explicitly so orchestrator flags the incident
+          ansible.builtin.fail:
+            msg: "Auto-remediation failed on {{ inventory_hostname }} for {{ critical_service }}. Alert sent."
+
+      always:
+        - name: Output diagnostic summary
+          ansible.builtin.debug:
+            msg:
+              host: "{{ inventory_hostname }}"
+              disk_usage_pct: "{{ disk_usage.stdout | default('N/A') }}%"
+              oom_events: "{{ oom_logs.stdout_lines | default([]) }}"
